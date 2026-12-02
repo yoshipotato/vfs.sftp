@@ -260,6 +260,10 @@ bool CSFTPSession::GetDirectoryOnce(const std::string& base,
         sftp_attributes attributes = nullptr;
 
         lock.lock();
+        // The lock is released between calls below, so a playback Read() may have sent new
+        // read-ahead requests since the last one. Collect their replies first, or this call
+        // would pull them off the channel where sftp_async_read() never finds them again.
+        QuiesceReadAhead();
         read = sftp_dir_eof(dir) == 0;
         attributes = sftp_readdir(m_sftp_session, dir);
         lock.unlock();
@@ -282,6 +286,7 @@ bool CSFTPSession::GetDirectoryOnce(const std::string& base,
           if (attributes->type == SSH_FILEXFER_TYPE_SYMLINK)
           {
             lock.lock();
+            QuiesceReadAhead();
             sftp_attributes_free(attributes);
             attributes = sftp_stat(m_sftp_session, CorrectPath(localPath).c_str());
             lock.unlock();
@@ -318,6 +323,7 @@ bool CSFTPSession::GetDirectoryOnce(const std::string& base,
       }
 
       lock.lock();
+      QuiesceReadAhead();
       sftp_closedir(dir);
       lock.unlock();
 
