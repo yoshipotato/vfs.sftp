@@ -35,7 +35,7 @@ static constexpr int SFTP_RECONNECT_COOLDOWN_SEC = 5; // after a failed connect,
 // (1 MiB) fills the pipe up to ~1 MiB / RTT and stays within libssh's default 2 MiB window.
 static constexpr uint32_t SFTP_READ_CHUNK = 32768;
 static constexpr size_t SFTP_READ_INITIAL_DEPTH = 4;
-static constexpr size_t SFTP_READ_MAX_DEPTH = 8; // 256 KiB in flight is plenty for ~70 Mbit/s
+static constexpr size_t SFTP_READ_MAX_DEPTH = 32; // 1 MiB in flight: ~35 MB/s at 30 ms RTT
 // libssh (0.9.x) loops forever, without any error, when the server stops sending mid-read.
 // Poll with our own deadline instead.
 static constexpr int SFTP_READ_STALL_SEC = 15;
