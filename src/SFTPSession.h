@@ -108,6 +108,8 @@ private:
   };
   int WaitAsyncRead(sftp_file handle, void* data, uint32_t len, uint32_t id, bool& stalled);
   void NoteStall(const char* where, uint64_t offset, size_t pending);
+  int ReceiveChunk(ReadAhead& ra, sftp_file handle);
+  void QuiesceReadAhead(sftp_file except = nullptr);
   ReadAhead& GetReadAhead(sftp_file handle);
   void FillReadAhead(ReadAhead& ra, sftp_file handle);
   void DrainReadAhead(ReadAhead& ra, sftp_file handle);
