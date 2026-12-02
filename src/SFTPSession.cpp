@@ -28,6 +28,12 @@ static constexpr int SFTP_RECONNECT_COOLDOWN_SEC = 5; // after a failed connect,
 static constexpr uint32_t SFTP_READ_CHUNK = 32768;
 static constexpr size_t SFTP_READ_INITIAL_DEPTH = 4;
 static constexpr size_t SFTP_READ_MAX_DEPTH = 32;
+// libssh (0.9.x) loops forever, without any error, when the server stops sending mid-read.
+// Poll with our own deadline instead.
+static constexpr int SFTP_READ_STALL_SEC = 15;
+static constexpr int SFTP_READ_SLOW_MS = 1500; // log replies slower than this
+static constexpr uint64_t SFTP_READ_STATS_BYTES = 32ull * 1024 * 1024; // throughput log interval
+static constexpr uint64_t SFTP_READ_LOG_FIRST = 40; // chunk-level debug lines per handle
 #ifndef S_ISREG
 #define S_ISREG(m) ((m & _S_IFREG) != 0)
 #endif
@@ -365,6 +371,37 @@ int CSFTPSession::Stat(const std::string& path, kodi::vfs::FileStatus& buffer)
   }
 }
 
+/*! sftp_async_read() with a deadline. Sets [stalled] if no reply arrived in time. */
+int CSFTPSession::WaitAsyncRead(sftp_file handle, void* data, uint32_t len, uint32_t id, bool& stalled)
+{
+  stalled = false;
+  sftp_file_set_nonblocking(handle); // makes libssh return SSH_AGAIN instead of waiting forever
+  const auto start = std::chrono::steady_clock::now();
+  int n;
+  while ((n = sftp_async_read(handle, data, len, id)) == SSH_AGAIN)
+  {
+    if (std::chrono::steady_clock::now() - start > std::chrono::seconds(SFTP_READ_STALL_SEC))
+    {
+      stalled = true;
+      n = SSH_ERROR;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  sftp_file_set_blocking(handle);
+  return n;
+}
+
+void CSFTPSession::NoteStall(const char* where, uint64_t offset, size_t pending)
+{
+  kodi::Log(ADDON_LOG_WARNING,
+            "SFTPSession: no reply to read-ahead request for %d s (%s, offset %llu, %zu requests "
+            "in flight). Turning read-ahead off for this server and reconnecting.",
+            SFTP_READ_STALL_SEC, where, static_cast<unsigned long long>(offset), pending);
+  m_stalled = true;
+  m_pipelineDisabled = true;
+}
+
 CSFTPSession::ReadAhead& CSFTPSession::GetReadAhead(sftp_file handle)
 {
   auto it = m_readAhead.find(handle);
@@ -404,8 +441,11 @@ void CSFTPSession::DrainReadAhead(ReadAhead& ra, sftp_file handle)
     // libssh returns immediately without consuming a reply once its EOF flag is set;
     // seeking clears that flag.
     sftp_seek64(handle, 0);
-    if (sftp_async_read(handle, tmp.data(), r.len, r.id) < 0)
+    bool stalled = false;
+    if (WaitAsyncRead(handle, tmp.data(), r.len, r.id, stalled) < 0)
     {
+      if (stalled)
+        NoteStall("draining", r.offset, ra.pending.size() + 1);
       ra.pending.clear(); // connection trouble; nothing more we can do
       break;
     }
@@ -451,6 +491,9 @@ int CSFTPSession::Seek(sftp_file handle, uint64_t position)
     return 0;
   }
 
+  kodi::Log(ADDON_LOG_DEBUG, "SFTPSession: seek %llu -> %llu, dropping %zu requests in flight",
+            static_cast<unsigned long long>(ra.pos), static_cast<unsigned long long>(position),
+            ra.pending.size());
   ra.buf.clear();
   ra.bufOff = 0;
   ra.pos = position;
@@ -463,6 +506,11 @@ int CSFTPSession::Read(sftp_file handle, void* buffer, size_t length)
 {
   std::unique_lock<std::recursive_mutex> lock(m_lock);
   m_LastActive = std::chrono::high_resolution_clock::now();
+
+  if (m_stalled)
+    return -1; // IsConnectionError() reports this; the caller reconnects and retries
+  if (m_pipelineDisabled)
+    return sftp_read(handle, buffer, length);
 
   ReadAhead& ra = GetReadAhead(handle);
   uint8_t* out = static_cast<uint8_t*>(buffer);
@@ -481,6 +529,17 @@ int CSFTPSession::Read(sftp_file handle, void* buffer, size_t length)
       ra.bufOff += n;
       ra.pos += n;
       copied += n;
+      ra.statBytes += n;
+      if (ra.statBytes >= SFTP_READ_STATS_BYTES)
+      {
+        const auto now = std::chrono::steady_clock::now();
+        const double sec = std::chrono::duration<double>(now - ra.statStart).count();
+        kodi::Log(ADDON_LOG_INFO, "SFTPSession: read-ahead at %llu MiB: %.1f MB/s (depth %zu)",
+                  static_cast<unsigned long long>(ra.pos >> 20),
+                  sec > 0 ? ra.statBytes / 1e6 / sec : 0.0, ra.depth);
+        ra.statBytes = 0;
+        ra.statStart = now;
+      }
       continue;
     }
     ra.buf.clear();
@@ -496,7 +555,32 @@ int CSFTPSession::Read(sftp_file handle, void* buffer, size_t length)
     ReadRequest r = ra.pending.front();
     ra.pending.pop_front();
     ra.buf.resize(r.len);
-    int n = sftp_async_read(handle, ra.buf.data(), r.len, r.id);
+    const auto waitStart = std::chrono::steady_clock::now();
+    bool stalled = false;
+    int n = WaitAsyncRead(handle, ra.buf.data(), r.len, r.id, stalled);
+    const auto waitMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - waitStart).count();
+
+    if (stalled)
+    {
+      NoteStall("reading", r.offset, ra.pending.size() + 1);
+      m_readAhead.erase(handle); // invalidates [ra]; return right away
+      return copied > 0 ? static_cast<int>(copied) : -1;
+    }
+    if (waitMs >= SFTP_READ_SLOW_MS)
+      kodi::Log(ADDON_LOG_WARNING,
+                "SFTPSession: slow reply (%lld ms) for offset %llu, %zu requests in flight",
+                static_cast<long long>(waitMs), static_cast<unsigned long long>(r.offset),
+                ra.pending.size());
+    if (ra.chunksLogged < SFTP_READ_LOG_FIRST)
+    {
+      ++ra.chunksLogged;
+      kodi::Log(ADDON_LOG_DEBUG,
+                "SFTPSession: read-ahead offset %llu asked %u got %d in %lld ms (depth %zu, %zu "
+                "in flight)",
+                static_cast<unsigned long long>(r.offset), r.len, n, static_cast<long long>(waitMs),
+                ra.depth, ra.pending.size());
+    }
 
     if (n < 0)
     {
@@ -831,6 +915,7 @@ CSFTPSession::ConnectResult CSFTPSession::ConnectOnce()
 void CSFTPSession::Disconnect()
 {
   m_readAhead.clear(); // handles die with the SFTP session; nothing to drain
+  m_stalled = false;
   if (m_sftp_session)
   {
     sftp_free(m_sftp_session);
@@ -877,7 +962,7 @@ bool CSFTPSession::Reconnect()
 bool CSFTPSession::IsConnectionError()
 {
   std::unique_lock<std::recursive_mutex> lock(m_lock);
-  if (!m_connected || !m_session || !ssh_is_connected(m_session))
+  if (m_stalled || !m_connected || !m_session || !ssh_is_connected(m_session))
     return true;
 
   if (ssh_get_error_code(m_session) == SSH_FATAL)

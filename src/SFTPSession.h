@@ -101,13 +101,23 @@ private:
     std::deque<ReadRequest> pending;
     std::vector<uint8_t> buf; // received, not yet consumed data (starts at pos)
     size_t bufOff = 0;
+    // diagnostics
+    uint64_t chunksLogged = 0;
+    uint64_t statBytes = 0;
+    std::chrono::steady_clock::time_point statStart = std::chrono::steady_clock::now();
   };
+  int WaitAsyncRead(sftp_file handle, void* data, uint32_t len, uint32_t id, bool& stalled);
+  void NoteStall(const char* where, uint64_t offset, size_t pending);
   ReadAhead& GetReadAhead(sftp_file handle);
   void FillReadAhead(ReadAhead& ra, sftp_file handle);
   void DrainReadAhead(ReadAhead& ra, sftp_file handle);
   void RestartReadAhead(ReadAhead& ra, sftp_file handle, uint64_t offset);
   void DropReadAhead(sftp_file handle);
   std::map<sftp_file, ReadAhead> m_readAhead;
+  // Set when a read-ahead reply never arrived. Makes IsConnectionError() true so the file layer
+  // reconnects, and keeps read-ahead off for this session afterwards (plain sftp_read).
+  bool m_stalled = false;
+  bool m_pipelineDisabled = false;
 
   std::string m_host;
   unsigned int m_port;
