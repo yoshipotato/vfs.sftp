@@ -525,10 +525,13 @@ int CSFTPSession::ReceiveChunk(ReadAhead& ra, sftp_file handle)
   int n = WaitAsyncRead(handle, ra.buf.data() + old, r.len, r.id, stalled);
   const auto waitMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                           std::chrono::steady_clock::now() - waitStart).count();
-  ra.buf.resize(old);
+  // NOTE: do not shrink to [old] here and grow again later: std::vector::resize() growth
+  // value-initialises (zero-fills) the new elements, which would wipe the data just received.
+  // Shrink once, directly to the size actually received.
 
   if (stalled)
   {
+    ra.buf.resize(old);
     NoteStall("reading", r.offset, ra.pending.size() + 1);
     return -2;
   }
@@ -551,6 +554,7 @@ int CSFTPSession::ReceiveChunk(ReadAhead& ra, sftp_file handle)
   {
     // Don't touch libssh further than a local seek: the connection may be dead and
     // IsConnectionError() needs the original error state.
+    ra.buf.resize(old);
     ra.pending.clear();
     ra.eof = false;
     ra.reqPos = ra.pos + (ra.buf.size() - ra.bufOff);
@@ -561,12 +565,13 @@ int CSFTPSession::ReceiveChunk(ReadAhead& ra, sftp_file handle)
   {
     // End of file: whatever is still in flight lies past it. Collect those replies now,
     // before any other call could pull them off the channel.
+    ra.buf.resize(old);
     ra.eof = true;
     DrainReadAhead(ra, handle);
     return 0;
   }
 
-  ra.buf.resize(old + static_cast<size_t>(n));
+  ra.buf.resize(old + static_cast<size_t>(n)); // shrink only (n <= r.len): data is preserved
   if (static_cast<uint32_t>(n) < r.len)
   {
     // Short reply (server caps read size, or last block of the file). The requests already in
