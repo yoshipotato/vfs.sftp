@@ -30,7 +30,7 @@ static constexpr int SFTP_RECONNECT_COOLDOWN_SEC = 5; // after a failed connect,
 // (1 MiB) fills the pipe up to ~1 MiB / RTT and stays within libssh's default 2 MiB window.
 static constexpr uint32_t SFTP_READ_CHUNK = 32768;
 static constexpr size_t SFTP_READ_INITIAL_DEPTH = 4;
-static constexpr size_t SFTP_READ_MAX_DEPTH = 32;
+static constexpr size_t SFTP_READ_MAX_DEPTH = 8; // 256 KiB in flight is plenty for ~70 Mbit/s
 // libssh (0.9.x) loops forever, without any error, when the server stops sending mid-read.
 // Poll with our own deadline instead.
 static constexpr int SFTP_READ_STALL_SEC = 15;
@@ -429,6 +429,23 @@ void CSFTPSession::NoteStall(const char* where, uint64_t offset, size_t pending)
             "SFTPSession: no reply to read-ahead request for %d s (%s, offset %llu, %zu requests "
             "in flight). Turning read-ahead off for this server and reconnecting.",
             SFTP_READ_STALL_SEC, where, static_cast<unsigned long long>(offset), pending);
+  // Is the server silent (nothing to read on the socket) or is libssh not draining data?
+  int readable = -1;
+  socket_t fd = ssh_get_fd(m_session);
+  if (fd != SSH_INVALID_SOCKET)
+  {
+    fd_set rfds;
+    FD_ZERO(&rfds);
+    FD_SET(fd, &rfds);
+    timeval tv;
+    tv.tv_sec = 0;
+    tv.tv_usec = 0;
+    readable = select(static_cast<int>(fd) + 1, &rfds, nullptr, nullptr, &tv) > 0 ? 1 : 0;
+  }
+  kodi::Log(ADDON_LOG_WARNING,
+            "SFTPSession: stall diagnostics: socket readable=%d (1 = data waiting for libssh, 0 = "
+            "server/proxy sent nothing), connected=%d, ssh error='%s'",
+            readable, ssh_is_connected(m_session), ssh_get_error(m_session));
   m_stalled = true;
   m_pipelineDisabled = true;
 }
