@@ -8,6 +8,8 @@
 #include "SFTPSession.h"
 #include "WinINetProxy.h"
 
+#include <algorithm>
+#include <cstring>
 #include <fcntl.h>
 #include <thread>
 #include <kodi/General.h>
@@ -21,6 +23,11 @@ static constexpr long SFTP_IO_TIMEOUT_SEC = 15; // blocking SFTP operations once
 static constexpr int SFTP_CONNECT_ATTEMPTS = 3; // connection attempts before giving up
 static constexpr int SFTP_RETRY_BASE_DELAY_MS = 1000; // delay between attempts, doubles each time
 static constexpr int SFTP_RECONNECT_COOLDOWN_SEC = 5; // after a failed connect, fail fast for this long
+// Read-ahead: 32 KiB is the largest read every SFTP server must support; 32 requests in flight
+// (1 MiB) fills the pipe up to ~1 MiB / RTT and stays within libssh's default 2 MiB window.
+static constexpr uint32_t SFTP_READ_CHUNK = 32768;
+static constexpr size_t SFTP_READ_INITIAL_DEPTH = 4;
+static constexpr size_t SFTP_READ_MAX_DEPTH = 32;
 #ifndef S_ISREG
 #define S_ISREG(m) ((m & _S_IFREG) != 0)
 #endif
@@ -149,7 +156,10 @@ void CSFTPSession::CloseFileHandle(sftp_file handle, unsigned int generation)
   // A handle from an earlier connection points at an SFTP session that has
   // already been freed, so it must not be touched.
   if (handle && generation == m_generation && m_sftp_session)
+  {
+    DropReadAhead(handle);
     sftp_close(handle);
+  }
 }
 
 bool CSFTPSession::GetDirectory(const std::string& base,
@@ -355,26 +365,188 @@ int CSFTPSession::Stat(const std::string& path, kodi::vfs::FileStatus& buffer)
   }
 }
 
+CSFTPSession::ReadAhead& CSFTPSession::GetReadAhead(sftp_file handle)
+{
+  auto it = m_readAhead.find(handle);
+  if (it == m_readAhead.end())
+  {
+    ReadAhead ra;
+    ra.pos = ra.reqPos = sftp_tell64(handle);
+    ra.chunk = SFTP_READ_CHUNK;
+    ra.depth = SFTP_READ_INITIAL_DEPTH;
+    it = m_readAhead.emplace(handle, std::move(ra)).first;
+  }
+  return it->second;
+}
+
+/*! Send read requests until [ra.depth] are in flight. */
+void CSFTPSession::FillReadAhead(ReadAhead& ra, sftp_file handle)
+{
+  while (!ra.eof && ra.pending.size() < ra.depth)
+  {
+    int id = sftp_async_read_begin(handle, ra.chunk);
+    if (id < 0)
+      break;
+    ra.pending.push_back({static_cast<uint32_t>(id), ra.chunk, ra.reqPos});
+    ra.reqPos += ra.chunk;
+  }
+}
+
+/*! Consume and discard every outstanding reply so none are left queued inside libssh. */
+void CSFTPSession::DrainReadAhead(ReadAhead& ra, sftp_file handle)
+{
+  std::vector<uint8_t> tmp;
+  while (!ra.pending.empty())
+  {
+    ReadRequest r = ra.pending.front();
+    ra.pending.pop_front();
+    tmp.resize(r.len);
+    // libssh returns immediately without consuming a reply once its EOF flag is set;
+    // seeking clears that flag.
+    sftp_seek64(handle, 0);
+    if (sftp_async_read(handle, tmp.data(), r.len, r.id) < 0)
+    {
+      ra.pending.clear(); // connection trouble; nothing more we can do
+      break;
+    }
+  }
+}
+
+/*! Throw away in-flight requests and start requesting again from [offset]. */
+void CSFTPSession::RestartReadAhead(ReadAhead& ra, sftp_file handle, uint64_t offset)
+{
+  DrainReadAhead(ra, handle);
+  sftp_seek64(handle, offset);
+  ra.reqPos = offset;
+  ra.eof = false;
+}
+
+void CSFTPSession::DropReadAhead(sftp_file handle)
+{
+  auto it = m_readAhead.find(handle);
+  if (it == m_readAhead.end())
+    return;
+  DrainReadAhead(it->second, handle);
+  m_readAhead.erase(it);
+}
+
 int CSFTPSession::Seek(sftp_file handle, uint64_t position)
 {
   std::unique_lock<std::recursive_mutex> lock(m_lock);
   m_LastActive = std::chrono::high_resolution_clock::now();
-  int result = sftp_seek64(handle, position);
-  return result;
+  auto it = m_readAhead.find(handle);
+  if (it == m_readAhead.end())
+    return sftp_seek64(handle, position);
+
+  ReadAhead& ra = it->second;
+  if (position == ra.pos)
+    return 0; // Kodi seeks to the current position a lot; keep the pipeline
+
+  // Seeking inside data we already received: just skip forward/back in the buffer.
+  uint64_t bufStart = ra.pos - ra.bufOff;
+  if (position >= bufStart && position <= bufStart + ra.buf.size())
+  {
+    ra.bufOff = static_cast<size_t>(position - bufStart);
+    ra.pos = position;
+    return 0;
+  }
+
+  ra.buf.clear();
+  ra.bufOff = 0;
+  ra.pos = position;
+  ra.depth = SFTP_READ_INITIAL_DEPTH;
+  RestartReadAhead(ra, handle, position);
+  return 0;
 }
 
 int CSFTPSession::Read(sftp_file handle, void* buffer, size_t length)
 {
   std::unique_lock<std::recursive_mutex> lock(m_lock);
   m_LastActive = std::chrono::high_resolution_clock::now();
-  int result = sftp_read(handle, buffer, length);
-  return result;
+
+  ReadAhead& ra = GetReadAhead(handle);
+  uint8_t* out = static_cast<uint8_t*>(buffer);
+  size_t copied = 0;
+
+  // After EOF, ask the server again (the file may have grown), like plain sftp_read would.
+  if (ra.eof && ra.bufOff >= ra.buf.size())
+    RestartReadAhead(ra, handle, ra.pos);
+
+  while (copied < length)
+  {
+    if (ra.bufOff < ra.buf.size())
+    {
+      size_t n = std::min(length - copied, ra.buf.size() - ra.bufOff);
+      std::memcpy(out + copied, ra.buf.data() + ra.bufOff, n);
+      ra.bufOff += n;
+      ra.pos += n;
+      copied += n;
+      continue;
+    }
+    ra.buf.clear();
+    ra.bufOff = 0;
+
+    if (ra.eof)
+      break;
+
+    FillReadAhead(ra, handle);
+    if (ra.pending.empty())
+      return copied > 0 ? static_cast<int>(copied) : -1;
+
+    ReadRequest r = ra.pending.front();
+    ra.pending.pop_front();
+    ra.buf.resize(r.len);
+    int n = sftp_async_read(handle, ra.buf.data(), r.len, r.id);
+
+    if (n < 0)
+    {
+      // Don't drain: the connection may be dead, and touching libssh again could overwrite the
+      // error state that IsConnectionError() inspects. Just forget the in-flight requests.
+      ra.buf.clear();
+      ra.bufOff = 0;
+      ra.pending.clear();
+      ra.eof = false;
+      ra.reqPos = ra.pos;
+      sftp_seek64(handle, ra.pos);
+      return copied > 0 ? static_cast<int>(copied) : -1;
+    }
+    if (n == 0)
+    {
+      // End of file: everything still in flight lies past it. Cleaned up on the next call.
+      ra.buf.clear();
+      ra.eof = true;
+      break;
+    }
+
+    ra.buf.resize(static_cast<size_t>(n));
+    if (static_cast<uint32_t>(n) < r.len)
+    {
+      // Short reply (server caps read size, or last block of the file). The requests already
+      // in flight are now at the wrong offsets, so discard them and continue from the right spot.
+      if (n >= 4096)
+        ra.chunk = static_cast<uint32_t>(n); // server limits reads to this size
+      RestartReadAhead(ra, handle, r.offset + static_cast<uint64_t>(n));
+    }
+    else if (ra.depth < SFTP_READ_MAX_DEPTH)
+    {
+      ra.depth = std::min<size_t>(ra.depth * 2, SFTP_READ_MAX_DEPTH);
+    }
+  }
+  return static_cast<int>(copied);
 }
 
 int CSFTPSession::Write(sftp_file handle, const void* buffer, size_t length)
 {
   std::unique_lock<std::recursive_mutex> lock(m_lock);
   m_LastActive = std::chrono::high_resolution_clock::now();
+  auto it = m_readAhead.find(handle);
+  if (it != m_readAhead.end())
+  {
+    // Reading and writing the same handle: go back to plain, position-exact I/O.
+    uint64_t pos = it->second.pos;
+    DropReadAhead(handle);
+    sftp_seek64(handle, pos);
+  }
   int result = sftp_write(handle, buffer, length);
   return result;
 }
@@ -383,8 +555,10 @@ int64_t CSFTPSession::GetPosition(sftp_file handle)
 {
   std::unique_lock<std::recursive_mutex> lock(m_lock);
   m_LastActive = std::chrono::high_resolution_clock::now();
-  int64_t result = sftp_tell64(handle);
-  return result;
+  auto it = m_readAhead.find(handle);
+  if (it != m_readAhead.end())
+    return static_cast<int64_t>(it->second.pos);
+  return sftp_tell64(handle);
 }
 
 bool CSFTPSession::IsIdle()
@@ -656,6 +830,7 @@ CSFTPSession::ConnectResult CSFTPSession::ConnectOnce()
 
 void CSFTPSession::Disconnect()
 {
+  m_readAhead.clear(); // handles die with the SFTP session; nothing to drain
   if (m_sftp_session)
   {
     sftp_free(m_sftp_session);

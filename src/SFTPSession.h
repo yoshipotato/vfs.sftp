@@ -9,6 +9,8 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdint>
+#include <deque>
 #include <functional>
 #include <kodi/addon-instance/VFS.h>
 #include <libssh/libssh.h>
@@ -79,6 +81,33 @@ private:
                         std::vector<kodi::vfs::CDirEntry>& items,
                         bool& connectionError);
   std::recursive_mutex m_lock;
+
+  // Pipelined read-ahead. libssh's sftp_read() sends one request and waits for its reply, so
+  // throughput is capped at (request size / round-trip time). Instead we keep several
+  // asynchronous read requests in flight per open file.
+  struct ReadRequest
+  {
+    uint32_t id; // libssh request id
+    uint32_t len; // bytes asked for
+    uint64_t offset; // file offset asked for
+  };
+  struct ReadAhead
+  {
+    uint64_t pos = 0; // logical position (bytes handed to the caller)
+    uint64_t reqPos = 0; // file offset of the next request to send
+    uint32_t chunk = 0; // bytes per request
+    size_t depth = 0; // requests to keep in flight right now (ramps up)
+    bool eof = false;
+    std::deque<ReadRequest> pending;
+    std::vector<uint8_t> buf; // received, not yet consumed data (starts at pos)
+    size_t bufOff = 0;
+  };
+  ReadAhead& GetReadAhead(sftp_file handle);
+  void FillReadAhead(ReadAhead& ra, sftp_file handle);
+  void DrainReadAhead(ReadAhead& ra, sftp_file handle);
+  void RestartReadAhead(ReadAhead& ra, sftp_file handle, uint64_t offset);
+  void DropReadAhead(sftp_file handle);
+  std::map<sftp_file, ReadAhead> m_readAhead;
 
   std::string m_host;
   unsigned int m_port;
