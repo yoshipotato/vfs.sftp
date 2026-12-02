@@ -16,6 +16,9 @@
 #include <sstream>
 #include <sys/stat.h>
 #include <sys/types.h>
+#ifndef _WIN32
+#include <sys/select.h>
+#endif
 
 // Timeouts and retries
 static constexpr long SFTP_CONNECT_TIMEOUT_SEC = 5; // per connection attempt
@@ -375,6 +378,30 @@ int CSFTPSession::Stat(const std::string& path, kodi::vfs::FileStatus& buffer)
   }
 }
 
+/*!
+ * Wait until the session's socket has data (or [ms] have passed). In non-blocking mode libssh 0.9
+ * reads only a few KiB per sftp_async_read() call before returning SSH_AGAIN. Sleeping a fixed
+ * millisecond after each of those calls capped throughput at a few MB/s (and on Windows a 1 ms
+ * sleep is often longer), so wait on the socket instead: this returns immediately while data is
+ * flowing and only blocks when the connection is really idle.
+ */
+static void WaitSocketReadable(ssh_session session, int ms)
+{
+  socket_t fd = ssh_get_fd(session);
+  if (fd == SSH_INVALID_SOCKET)
+  {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    return;
+  }
+  fd_set rfds;
+  FD_ZERO(&rfds);
+  FD_SET(fd, &rfds);
+  timeval tv;
+  tv.tv_sec = ms / 1000;
+  tv.tv_usec = (ms % 1000) * 1000;
+  select(static_cast<int>(fd) + 1, &rfds, nullptr, nullptr, &tv);
+}
+
 /*! sftp_async_read() with a deadline. Sets [stalled] if no reply arrived in time. */
 int CSFTPSession::WaitAsyncRead(sftp_file handle, void* data, uint32_t len, uint32_t id, bool& stalled)
 {
@@ -390,7 +417,7 @@ int CSFTPSession::WaitAsyncRead(sftp_file handle, void* data, uint32_t len, uint
       n = SSH_ERROR;
       break;
     }
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    WaitSocketReadable(m_session, 20);
   }
   sftp_file_set_blocking(handle);
   return n;
