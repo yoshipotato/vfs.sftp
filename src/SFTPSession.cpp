@@ -8,6 +8,9 @@
 #include "SFTPSession.h"
 #include "WinINetProxy.h"
 
+// ssh_set_log_callback() and ssh_logging_callback are declared here, not in libssh.h (libssh 0.9)
+#include <libssh/callbacks.h>
+
 #include <algorithm>
 #include <cstring>
 #include <deque>
