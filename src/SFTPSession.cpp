@@ -10,6 +10,8 @@
 
 #include <algorithm>
 #include <cstring>
+#include <deque>
+#include <mutex>
 #include <fcntl.h>
 #include <thread>
 #include <kodi/General.h>
@@ -56,6 +58,24 @@ static constexpr uint64_t SFTP_READ_LOG_FIRST = 40; // chunk-level debug lines p
 #define S_IRWXU 00700
 #endif
 
+
+// libssh's own protocol log, kept in memory (last lines only) and written to the Kodi log when a
+// read stalls. It shows channel window sizes and WINDOW_ADJUST packets, which tell whether the
+// server is waiting for us (flow control) or has simply gone quiet.
+static std::mutex s_sshLogMutex;
+static std::deque<std::string> s_sshLog;
+static constexpr size_t SFTP_SSHLOG_LINES = 300;
+static void SshLogCallback(int priority, const char* function, const char* buffer, void*)
+{
+  const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now().time_since_epoch()).count() % 1000000;
+  std::string line = std::to_string(ms) + " [" + std::to_string(priority) + "] " +
+                     (function ? function : "") + ": " + (buffer ? buffer : "");
+  std::lock_guard<std::mutex> lock(s_sshLogMutex);
+  s_sshLog.push_back(std::move(line));
+  if (s_sshLog.size() > SFTP_SSHLOG_LINES)
+    s_sshLog.pop_front();
+}
 
 static std::string CorrectPath(const std::string& path)
 {
@@ -446,6 +466,13 @@ void CSFTPSession::NoteStall(const char* where, uint64_t offset, size_t pending)
             "SFTPSession: stall diagnostics: socket readable=%d (1 = data waiting for libssh, 0 = "
             "server/proxy sent nothing), connected=%d, ssh error='%s'",
             readable, ssh_is_connected(m_session), ssh_get_error(m_session));
+  {
+    std::lock_guard<std::mutex> lock(s_sshLogMutex);
+    kodi::Log(ADDON_LOG_WARNING, "SFTPSession: last %zu libssh log lines follow (ms [level] function: text)",
+              s_sshLog.size());
+    for (const std::string& line : s_sshLog)
+      kodi::Log(ADDON_LOG_WARNING, "libssh %s", line.c_str());
+  }
   m_stalled = true;
   m_pipelineDisabled = true;
 }
@@ -924,7 +951,8 @@ CSFTPSession::ConnectResult CSFTPSession::ConnectOnce()
   }
 #endif
 
-  int verbosity = SSH_LOG_NOLOG;
+  ssh_set_log_callback(SshLogCallback);
+  int verbosity = SSH_LOG_PROTOCOL;
   ssh_options_set(m_session, SSH_OPTIONS_LOG_VERBOSITY, &verbosity);
   ssh_options_set(m_session, SSH_OPTIONS_TIMEOUT, &timeout);
 
